@@ -69,13 +69,42 @@ This is not specific to Docker builds. The harness answers one question: "How fa
 
 The instrumentation is the same regardless of workload. The cost is always fractions of a penny because spot instances bill by the second and the instance doesn't survive past the measurement.
 
+## Diagnosing failed runs
+
+The harness installs the AWS CLI as the first step and sets a `trap EXIT` that uploads `/var/log/buildbench.log`, `/var/log/cloud-init.log`, `/var/log/cloud-init-output.log`, and a small `exit.txt` (with `cloud-init status --long` output and the script's exit code) to a `diagnostics/` subdirectory in S3. This happens regardless of whether the build reached `summary.json`. If the run looks unsuccessful, that's where to look.
+
+```bash
+aws s3 ls   s3://my-bucket/<prefix>/<instance>/
+aws s3 sync s3://my-bucket/<prefix>/<instance>/diagnostics/ ./diagnostics/
+cat diagnostics/exit.txt           # exit code + cloud-init status
+less diagnostics/buildbench.log    # your build's stdout/stderr
+less diagnostics/cloud-init.log    # bootstrap + IAM + network errors land here
+```
+
+The presence-or-absence pattern tells you what happened:
+
+| `summary.json` | `diagnostics/exit.txt` says | What it means |
+|---|---|---|
+| present | `exit_code=0` | Build succeeded |
+| present | `exit_code≠0` | Harness completed but your build script failed; look in `build.log` |
+| missing  | `exit_code≠0` | Harness died before the build (IAM not propagated, S3 unreachable, dnf failed); look in `cloud-init.log` |
+| missing  | missing | The AWS CLI install failed and nothing could upload. Symptom: instance terminated by self-shutdown but S3 is empty. Cause is almost always default-SG egress (see Gotchas) or a region/AMI mismatch. Look at the spot request itself in the EC2 console. |
+
 ## Gotchas
 
 A few things bite people the first time.
 
-**Spot capacity.** Larger instance types in popular AZs run out. If `run-instances` errors with `InsufficientInstanceCapacity`, try a different AZ or step down a size. For benchmarking, you only need one instance for a few minutes — pass `--no-spot` if you want guaranteed capacity.
+**Spot capacity at launch.** Larger instance types in popular AZs run out. If `run-instances` errors with `InsufficientInstanceCapacity`, try a different AZ or step down a size. Use `aws ec2 get-spot-placement-scores --instance-types <T> --target-capacity 1 --single-availability-zone --region-names <R>` to pick the best-scoring AZ before launching. For benchmarking, you only need one instance for a few minutes — pass `--no-spot` if you want guaranteed capacity.
+
+**Spot interruption mid-build.** Modern spot capacity is reclaimed by AWS based on on-demand demand, not by your bid price. For builds expected to run longer than ~5 minutes in a constrained region, mid-build reclamation is a real risk regardless of how high your max-price is. Symptoms: `BuildKit rpc error: code = Unavailable` mid-compile, or any other process-died-unexpectedly pattern. Check the spot instance request afterwards — `describe-spot-instance-requests --filters Name=instance-id,Values=<id>` shows `instance-terminated-no-capacity` when this happens. For builds that need to *complete*, pass `--no-spot`. The cost difference at single-run scale is pennies. **One consolation:** AWS doesn't bill for spot instances that AWS itself reclaims within the first hour of runtime — so a failed bench attempt costs $0. The official policy: *"If your Spot Instance is interrupted by Amazon EC2 in the first instance hour, you are not charged for the partial hour."* Cheap to retry on a different AZ or instance size before falling back to on-demand.
 
 **Default security group egress.** A fresh VPC's default security group allows all outbound traffic. If someone has tightened it, the instance can't reach Docker Hub, the CloudWatch Agent endpoint, or your S3 bucket. The build will hang on `dnf install` with no error. Pass `--security-group` with a known-good SG.
+
+**Subnet doesn't auto-assign public IPs.** Some "public" subnets have IGW routing but `MapPublicIpOnLaunch=false`. The instance launches but can't reach the internet. Pass `--associate-public-ip` to force a public IP via `--network-interfaces`. Symptom: bootstrap hangs before the trap fires; no diagnostics in S3.
+
+**Root volume too small for big Docker builds.** The default Amazon Linux 2023 root volume is 8 GiB. A multi-stage Docker build that compiles C/C++ libraries from source (tesseract, leptonica, etc.) plus a sizable runtime image plus dnf caches plus intermediate layer storage can easily exhaust this. Symptom: `BuildKit rpc error: code = Unavailable` mid-build with no other signal. Pass `--volume-size N` (e.g. `--volume-size 30`) to get a roomier root volume.
+
+**IMDSv2 enforcement.** If your AWS account enforces IMDSv2 at the org or account level, unauthenticated metadata calls fail silently. buildbench's harness uses IMDSv2 tokens for every metadata call — this is required, not optional. If you're forking the harness for your own scripts, make sure your metadata reads route through the `imds()` helper, never bare `curl 169.254.169.254`.
 
 **Private repos.** If your build script clones from a private repo, the spot instance has no credentials. Embed the source in the build script, use AWS CodeCommit with the instance role, or pre-stage the source in S3.
 

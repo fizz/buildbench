@@ -32,6 +32,10 @@ OPTIONAL
   --region R             AWS region (default: \$AWS_REGION or aws config)
   --prefix P             S3 key prefix (default: buildbench/<UTC timestamp>)
   --no-spot              Launch on-demand instead of spot (default: spot)
+  --associate-public-ip  Force public IP assignment. Use when the chosen subnet
+                         has IGW routing but doesn't auto-assign public IPs.
+  --volume-size N        Root volume size in GiB (default: AMI default, typically 8).
+                         Increase for Docker builds with large multi-stage compiles.
 
 OUTPUT
   Prints the instance ID, the CloudWatch dashboard URL, and the S3 results path.
@@ -68,6 +72,8 @@ AMI_ID=""
 REGION="${AWS_REGION:-}"
 PREFIX=""
 USE_SPOT=1
+ASSOCIATE_PUBLIC_IP=0
+VOLUME_SIZE=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -83,6 +89,8 @@ while [[ $# -gt 0 ]]; do
     --region) REGION="$2"; shift 2 ;;
     --prefix) PREFIX="$2"; shift 2 ;;
     --no-spot) USE_SPOT=0; shift ;;
+    --associate-public-ip) ASSOCIATE_PUBLIC_IP=1; shift ;;
+    --volume-size) VOLUME_SIZE="$2"; shift 2 ;;
     *) err "unknown option '$1'" ;;
   esac
 done
@@ -151,23 +159,33 @@ sed \
   -e "s|__RESULTS_PREFIX__|$PREFIX|g" \
   -e "s|__BUILD_SCRIPT_S3__|$BUILD_SCRIPT_S3|g" \
   -e "s|__CW_CONFIG_S3__|$CW_CONFIG_S3|g" \
+  -e "s|__REGION__|$REGION|g" \
+  -e "s|__INSTANCE_TYPE__|$INSTANCE_TYPE|g" \
   "$TEMPLATES_DIR/userdata.sh" > "$WORK/userdata.sh"
 
 RUN_ARGS=(
   --region "$REGION"
   --image-id "$AMI_ID"
   --instance-type "$INSTANCE_TYPE"
-  --subnet-id "$SUBNET_ID"
-  --security-group-ids "$SECURITY_GROUP"
   --iam-instance-profile "Name=$INSTANCE_PROFILE"
   --user-data "file://$WORK/userdata.sh"
   --instance-initiated-shutdown-behavior terminate
-  --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=buildbench-$INSTANCE_TYPE},{Key=buildbench-namespace,Value=$NAMESPACE},{Key=buildbench-prefix,Value=$PREFIX}]"
+  --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=buildbench-$INSTANCE_TYPE},{Key=managed-by,Value=buildbench},{Key=buildbench-namespace,Value=$NAMESPACE},{Key=buildbench-prefix,Value=$PREFIX}]"
   --count 1
 )
 
+if [[ $ASSOCIATE_PUBLIC_IP -eq 1 ]]; then
+  RUN_ARGS+=(--network-interfaces "AssociatePublicIpAddress=true,DeviceIndex=0,SubnetId=$SUBNET_ID,Groups=$SECURITY_GROUP")
+else
+  RUN_ARGS+=(--subnet-id "$SUBNET_ID" --security-group-ids "$SECURITY_GROUP")
+fi
+
 if [[ $USE_SPOT -eq 1 ]]; then
   RUN_ARGS+=(--instance-market-options 'MarketType=spot,SpotOptions={SpotInstanceType=one-time,InstanceInterruptionBehavior=terminate}')
+fi
+
+if [[ -n "$VOLUME_SIZE" ]]; then
+  RUN_ARGS+=(--block-device-mappings "DeviceName=/dev/xvda,Ebs={VolumeSize=$VOLUME_SIZE,VolumeType=gp3,DeleteOnTermination=true}")
 fi
 
 INSTANCE_JSON=$(aws ec2 run-instances "${RUN_ARGS[@]}")
