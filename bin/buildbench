@@ -1,0 +1,193 @@
+#!/usr/bin/env bash
+# buildbench — launch a self-terminating spot instance, run a build, collect metrics.
+# https://github.com/fizz/buildbench
+
+set -euo pipefail
+
+VERSION="0.1.0"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+TEMPLATES_DIR="$REPO_ROOT/templates"
+
+usage() {
+  cat <<EOF
+buildbench v$VERSION — measure builds on the target hardware, not your laptop
+
+USAGE
+  buildbench run --instance-type T --script S --bucket B [options]
+  buildbench --help
+
+REQUIRED
+  --instance-type T      EC2 instance type (e.g. r6g.large, c7g.xlarge, m7i.large)
+  --script S             Path to your build script (bash, executable)
+  --bucket B             S3 bucket for results and intermediate artifacts
+
+OPTIONAL
+  --namespace N          CloudWatch namespace (default: BuildBench)
+  --interval I           Metrics collection interval in seconds (default: 2)
+  --instance-profile P   IAM instance profile name (default: buildbench)
+  --subnet-id S          Subnet ID (default: first subnet in the default VPC)
+  --security-group SG    Security group ID (default: default SG of the VPC)
+  --ami-id AMI           AMI ID (default: latest Amazon Linux 2023 for the arch)
+  --region R             AWS region (default: \$AWS_REGION or aws config)
+  --prefix P             S3 key prefix (default: buildbench/<UTC timestamp>)
+  --no-spot              Launch on-demand instead of spot (default: spot)
+
+OUTPUT
+  Prints the instance ID, the CloudWatch dashboard URL, and the S3 results path.
+  The instance terminates itself after the build. Watch S3 for summary.json.
+
+EXAMPLES
+  buildbench run --instance-type r6g.xlarge --script ./build.sh --bucket my-bench
+
+  buildbench run --instance-type c7g.large --script ./build.sh \\
+    --bucket my-bench --namespace docling-builds --interval 5
+EOF
+}
+
+err() { echo "buildbench: $*" >&2; exit 1; }
+
+[[ $# -eq 0 ]] && { usage; exit 1; }
+
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+  -v|--version) echo "buildbench v$VERSION"; exit 0 ;;
+  run) shift ;;
+  *) err "unknown command '${1:-}'. Try 'buildbench --help'." ;;
+esac
+
+INSTANCE_TYPE=""
+SCRIPT=""
+BUCKET=""
+NAMESPACE="BuildBench"
+INTERVAL=2
+INSTANCE_PROFILE="buildbench"
+SUBNET_ID=""
+SECURITY_GROUP=""
+AMI_ID=""
+REGION="${AWS_REGION:-}"
+PREFIX=""
+USE_SPOT=1
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --instance-type) INSTANCE_TYPE="$2"; shift 2 ;;
+    --script) SCRIPT="$2"; shift 2 ;;
+    --bucket) BUCKET="$2"; shift 2 ;;
+    --namespace) NAMESPACE="$2"; shift 2 ;;
+    --interval) INTERVAL="$2"; shift 2 ;;
+    --instance-profile) INSTANCE_PROFILE="$2"; shift 2 ;;
+    --subnet-id) SUBNET_ID="$2"; shift 2 ;;
+    --security-group) SECURITY_GROUP="$2"; shift 2 ;;
+    --ami-id) AMI_ID="$2"; shift 2 ;;
+    --region) REGION="$2"; shift 2 ;;
+    --prefix) PREFIX="$2"; shift 2 ;;
+    --no-spot) USE_SPOT=0; shift ;;
+    *) err "unknown option '$1'" ;;
+  esac
+done
+
+[[ -z "$INSTANCE_TYPE" ]] && err "--instance-type is required"
+[[ -z "$SCRIPT" ]]        && err "--script is required"
+[[ -z "$BUCKET" ]]        && err "--bucket is required"
+[[ ! -f "$SCRIPT" ]]      && err "build script not found: $SCRIPT"
+
+[[ -z "$REGION" ]] && REGION=$(aws configure get region 2>/dev/null || echo "")
+[[ -z "$REGION" ]] && err "no region — pass --region or set AWS_REGION"
+
+aws sts get-caller-identity --region "$REGION" >/dev/null 2>&1 \
+  || err "AWS credentials not valid in region $REGION"
+
+case "$INSTANCE_TYPE" in
+  *g.*|*gd.*|*gn.*) ARCH="arm64" ;;
+  *) ARCH="x86_64" ;;
+esac
+
+if [[ -z "$AMI_ID" ]]; then
+  AMI_ID=$(aws ec2 describe-images --region "$REGION" \
+    --owners amazon \
+    --filters \
+      "Name=name,Values=al2023-ami-2023*-kernel-*-$ARCH" \
+      "Name=state,Values=available" \
+    --query 'Images | sort_by(@,&CreationDate)[-1].ImageId' \
+    --output text 2>/dev/null)
+  [[ -z "$AMI_ID" || "$AMI_ID" == "None" ]] && err "no AL2023 AMI found for $ARCH in $REGION"
+fi
+
+if [[ -z "$SUBNET_ID" ]]; then
+  SUBNET_ID=$(aws ec2 describe-subnets --region "$REGION" \
+    --filters "Name=default-for-az,Values=true" \
+    --query 'Subnets[0].SubnetId' --output text 2>/dev/null)
+  [[ -z "$SUBNET_ID" || "$SUBNET_ID" == "None" ]] && err "no default subnet in $REGION — pass --subnet-id"
+fi
+
+if [[ -z "$SECURITY_GROUP" ]]; then
+  VPC_ID=$(aws ec2 describe-subnets --region "$REGION" \
+    --subnet-ids "$SUBNET_ID" --query 'Subnets[0].VpcId' --output text)
+  SECURITY_GROUP=$(aws ec2 describe-security-groups --region "$REGION" \
+    --filters "Name=group-name,Values=default" "Name=vpc-id,Values=$VPC_ID" \
+    --query 'SecurityGroups[0].GroupId' --output text)
+fi
+
+[[ -z "$PREFIX" ]] && PREFIX="buildbench/$(date -u +%Y%m%dT%H%M%SZ)"
+SCRIPT_KEY="$PREFIX/build.sh"
+CW_CONFIG_KEY="$PREFIX/cloudwatch-agent.json"
+BUILD_SCRIPT_S3="s3://$BUCKET/$SCRIPT_KEY"
+CW_CONFIG_S3="s3://$BUCKET/$CW_CONFIG_KEY"
+
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+
+sed -e "s/__INTERVAL__/$INTERVAL/g" -e "s/__NAMESPACE__/$NAMESPACE/g" \
+  "$TEMPLATES_DIR/cloudwatch-agent.json" > "$WORK/cw.json"
+
+aws s3 cp "$SCRIPT" "$BUILD_SCRIPT_S3" --region "$REGION" >/dev/null
+aws s3 cp "$WORK/cw.json" "$CW_CONFIG_S3" --region "$REGION" >/dev/null
+
+sed \
+  -e "s|__NAMESPACE__|$NAMESPACE|g" \
+  -e "s|__INTERVAL__|$INTERVAL|g" \
+  -e "s|__RESULTS_BUCKET__|$BUCKET|g" \
+  -e "s|__RESULTS_PREFIX__|$PREFIX|g" \
+  -e "s|__BUILD_SCRIPT_S3__|$BUILD_SCRIPT_S3|g" \
+  -e "s|__CW_CONFIG_S3__|$CW_CONFIG_S3|g" \
+  "$TEMPLATES_DIR/userdata.sh" > "$WORK/userdata.sh"
+
+RUN_ARGS=(
+  --region "$REGION"
+  --image-id "$AMI_ID"
+  --instance-type "$INSTANCE_TYPE"
+  --subnet-id "$SUBNET_ID"
+  --security-group-ids "$SECURITY_GROUP"
+  --iam-instance-profile "Name=$INSTANCE_PROFILE"
+  --user-data "file://$WORK/userdata.sh"
+  --instance-initiated-shutdown-behavior terminate
+  --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=buildbench-$INSTANCE_TYPE},{Key=buildbench-namespace,Value=$NAMESPACE},{Key=buildbench-prefix,Value=$PREFIX}]"
+  --count 1
+)
+
+if [[ $USE_SPOT -eq 1 ]]; then
+  RUN_ARGS+=(--instance-market-options 'MarketType=spot,SpotOptions={SpotInstanceType=one-time,InstanceInterruptionBehavior=terminate}')
+fi
+
+INSTANCE_JSON=$(aws ec2 run-instances "${RUN_ARGS[@]}")
+INSTANCE_ID=$(echo "$INSTANCE_JSON" | sed -n 's/.*"InstanceId": "\([^"]*\)".*/\1/p' | head -1)
+[[ -z "$INSTANCE_ID" ]] && err "run-instances returned no instance id"
+
+CW_URL="https://${REGION}.console.aws.amazon.com/cloudwatch/home?region=${REGION}#metricsV2:graph=~();query=~'*7b${NAMESPACE}*7d"
+
+cat <<EOF
+launched:        $INSTANCE_ID  ($INSTANCE_TYPE in $REGION)
+ami:             $AMI_ID  ($ARCH)
+spot:            $([ $USE_SPOT -eq 1 ] && echo "yes" || echo "no — on-demand")
+
+build script:    $BUILD_SCRIPT_S3
+cw config:       $CW_CONFIG_S3
+results:         s3://$BUCKET/$PREFIX/$INSTANCE_TYPE-$INSTANCE_ID/
+
+watch live:      $CW_URL
+watch results:   aws s3 ls s3://$BUCKET/$PREFIX/ --recursive
+
+The instance will terminate itself when the build finishes.
+Check s3://$BUCKET/$PREFIX/$INSTANCE_TYPE-$INSTANCE_ID/summary.json for results.
+EOF

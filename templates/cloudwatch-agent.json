@@ -1,0 +1,72 @@
+{
+  "agent": {
+    "metrics_collection_interval": __INTERVAL__,
+    "run_as_user": "root"
+  },
+  "metrics": {
+    "namespace": "__NAMESPACE__",
+    "append_dimensions": {
+      "InstanceType": "${aws:InstanceType}",
+      "InstanceId": "${aws:InstanceId}"
+    },
+    "metrics_collected": {
+      "mem": {
+        "measurement": [
+          "mem_used_percent",
+          "mem_used",
+          "mem_available",
+          "mem_cached",
+          "mem_buffered"
+        ],
+        "metrics_collection_interval": __INTERVAL__
+      },
+      "cpu": {
+        "measurement": [
+          "cpu_usage_idle",
+          "cpu_usage_user",
+          "cpu_usage_system",
+          "cpu_usage_iowait",
+          "cpu_usage_steal"
+        ],
+        "totalcpu": true,
+        "metrics_collection_interval": __INTERVAL__
+      },
+      "swap": {
+        "measurement": [
+          "swap_used_percent",
+          "swap_used"
+        ],
+        "metrics_collection_interval": __INTERVAL__
+      },
+      "disk": {
+        "measurement": [
+          "used_percent",
+          "inodes_free"
+        ],
+        "resources": ["/"],
+        "metrics_collection_interval": __INTERVAL__
+      },
+      "diskio": {
+        "measurement": [
+          "io_time",
+          "read_bytes",
+          "write_bytes",
+          "reads",
+          "writes"
+        ],
+        "resources": ["*"],
+        "metrics_collection_interval": __INTERVAL__
+      },
+      "net": {
+        "measurement": [
+          "bytes_sent",
+          "bytes_recv",
+          "drop_in",
+          "drop_out"
+        ],
+        "resources": ["*"],
+        "metrics_collection_interval": __INTERVAL__
+      }
+    }
+  }
+}

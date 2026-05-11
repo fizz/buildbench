@@ -1,0 +1,14 @@
+*.tfstate
+*.tfstate.*
+.terraform/
+.terraform.lock.hcl
+terraform.tfvars
+*.auto.tfvars
+
+.DS_Store
+*.swp
+*~
+
+results/
+*.sar
+*.out
